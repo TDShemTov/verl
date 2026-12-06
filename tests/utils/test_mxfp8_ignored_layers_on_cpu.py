@@ -84,6 +84,29 @@ def test_native_fp8_text_aliases_only_expand_for_exact_vlm_exclusions(mode, is_m
 
 
 @requires_ct
+def test_native_fp8_substring_matches_literal_checkpoint_names():
+    quantizer = Fp8ConfigWeightQuantizer(
+        {
+            "quant_method": "fp8",
+            "ignored_layers": ["model."],
+            "ignored_layers_match_mode": "substring",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [128, 128],
+        },
+        is_multimodal=True,
+    )
+    weight = torch.ones(128, 128, dtype=torch.bfloat16)
+    checkpoint_key = "model.layers.0.mlp.gate_proj.base_layer.weight"
+    unprefixed_key = checkpoint_key.removeprefix("model.")
+
+    exported = dict(quantizer([(checkpoint_key, weight), (unprefixed_key, weight)]))
+
+    assert exported[checkpoint_key] is weight
+    assert set(exported) == {checkpoint_key, unprefixed_key, unprefixed_key + "_scale_inv"}
+    assert exported[unprefixed_key].dtype == torch.float8_e4m3fn
+
+
+@requires_ct
 def test_native_fp8_ignore_matches_unwrapped_lora_base_name():
     quantizer = Fp8ConfigWeightQuantizer(
         {

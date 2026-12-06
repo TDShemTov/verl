@@ -435,26 +435,25 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
                 f"got activation_scheme={activation_scheme!r}, weight_block_size={block_size!r}, "
                 f"store_dtype={store_dtype!r}"
             )
-        self.ignore = [
-            _module_name_for_quant_match(module)
-            for module in get_fp8_ignored_layers(fp8_config, is_multimodal=is_multimodal)
-        ]
         self.ignore_match_mode = fp8_config.get("ignored_layers_match_mode", "exact")
         if self.ignore_match_mode not in ("exact", "substring", "suffix"):
             raise ValueError(f"Unsupported ignored_layers_match_mode={self.ignore_match_mode!r}")
+        self.ignore = get_fp8_ignored_layers(fp8_config, is_multimodal=is_multimodal)
+        if self.ignore_match_mode != "substring":
+            self.ignore = [_module_name_for_quant_match(module) for module in self.ignore]
         self.scheme = _scheme_for_preset("FP8_BLOCK", ["Linear"])
         self.schemes = [self.scheme]
         self.linear_scheme = self.scheme
 
     def _is_ignored(self, module: str) -> bool:
-        module = _module_name_for_quant_match(module)
-        if _matches(module, DEFAULT_IGNORE):
+        normalized = _module_name_for_quant_match(module)
+        if _matches(normalized, DEFAULT_IGNORE):
             return True
         if self.ignore_match_mode == "exact":
-            return module in self.ignore
+            return normalized in self.ignore
         if self.ignore_match_mode == "substring":
             return any(ignored in module for ignored in self.ignore)
-        return any(module == ignored or module.endswith(f".{ignored}") for ignored in self.ignore)
+        return any(normalized == ignored or normalized.endswith(f".{ignored}") for ignored in self.ignore)
 
     def _module_scheme(self, module: str) -> Optional["QuantizationScheme"]:
         return None if self._is_ignored(module) else self.scheme
