@@ -19,7 +19,7 @@ import torch
 
 pytest.importorskip("megatron.core")
 
-from verl.utils import megatron_utils  # noqa: E402
+from verl.workers.engine.megatron.utils import megatron_utils  # noqa: E402
 
 
 def test_offload_keeps_storage_already_on_cpu(monkeypatch):
