@@ -14,6 +14,7 @@
 import asyncio
 import concurrent.futures
 import threading
+import traceback
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Generator
@@ -321,6 +322,30 @@ class ColocatedCheckpointEngine(CheckpointEngine):
         self.weights = None
 
 
+@dataclass
+class _DrainedDeltaFailure:
+    """An adapter failure after this receiver's final transport operation."""
+
+    error: bytes | None
+    remote_traceback: str
+
+    @classmethod
+    def capture(cls, exc: Exception):
+        try:
+            error = ray.cloudpickle.dumps(exc)
+        except Exception:
+            error = None  # e.g. aiohttp response errors with unpickleable request headers
+        return cls(error, "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+
+    def as_exception(self) -> Exception:
+        if self.error is not None:
+            try:
+                return ray.cloudpickle.loads(self.error)
+            except Exception:
+                pass
+        return RuntimeError(self.remote_traceback)
+
+
 class CheckpointEngineWorker(Worker):
     """CheckpointEngineWorker colocated with inference engine's WorkerProc on same GPU.
 
@@ -389,16 +414,32 @@ class CheckpointEngineWorker(Worker):
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     async def update_weights(self, global_steps: int = None):
         weights = self.checkpoint_engine.receive_weights(global_steps=global_steps)
+        wire_format = getattr(self.checkpoint_engine, "wire_format", "named_tensors")
+        drained = False
+
+        def track_delta_flushes():
+            nonlocal drained
+            for flush in weights:
+                # The last broadcast has returned even if applying that flush raises.
+                drained = flush[1]
+                yield flush
+                del flush
+            drained = True  # includes the empty terminal marker
+
         try:
             await self.server_adapter.update_weights(
-                weights,
+                track_delta_flushes() if wire_format == "delta_flush" else weights,
                 global_steps=global_steps,
-                wire_format=getattr(self.checkpoint_engine, "wire_format", "named_tensors"),
+                wire_format=wire_format,
             )
         except DeltaWeightUpdateRejected as exc:
             # The receive stream was drained. Return a result so the manager waits
             # for the other replicas and senders before invalidating their diff base.
             return DeltaWeightUpdateRejected(str(exc))
+        except Exception as exc:
+            if not drained:
+                raise  # a peer may still be blocked in a collective
+            return _DrainedDeltaFailure.capture(exc)
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE, blocking=False)
     def execute_checkpoint_engine(self, method: str, *args, **kwargs):
@@ -534,8 +575,13 @@ class CheckpointEngineManager:
         actor_wg = self.actor_wg
 
         # 1. prepare all workers
+        # A previous sender/receiver RPC or finalize may have failed before every
+        # trainer could invalidate its snapshots. Never use a sparse diff on that retry.
+        trainer_prepare = (
+            "prepare_full_seed" if self._weights_dirty and hasattr(self.backend_cls, "prepare_full_seed") else "prepare"
+        )
         metadata = ray.get(
-            actor_wg.execute_checkpoint_engine(["prepare"] * actor_wg.world_size)
+            actor_wg.execute_checkpoint_engine([trainer_prepare] * actor_wg.world_size)
             + rollout.execute_checkpoint_engine(["prepare"] * rollout.world_size)
         )
 
@@ -786,21 +832,32 @@ class CheckpointEngineManager:
         self._weights_dirty = True
         rollout_committed = rollout.update_weights(global_steps=global_steps)
         results = await asyncio.gather(*trainer_published, *rollout_committed)
-        rejection = next(
-            (r for r in results[len(trainer_published) :] if isinstance(r, DeltaWeightUpdateRejected)), None
-        )
-        if rejection is None:
-            self._weights_dirty = False
-            self._applied_global_steps = global_steps
+        receiver_results = results[len(trainer_published) :]
+        # Preserve a post-flush failure (e.g. a lost end-update response) even when
+        # a sibling also rejected admission. Every participating transport has drained.
+        failure = next((r.as_exception() for r in receiver_results if isinstance(r, _DrainedDeltaFailure)), None)
+        if failure is None:
+            failure = next((r for r in receiver_results if isinstance(r, DeltaWeightUpdateRejected)), None)
 
-        trainer_finalize = "finalize" if rejection is None else "finalize_rejected_update"
-        await asyncio.gather(
-            *self.actor_wg.execute_checkpoint_engine([trainer_finalize] * self.actor_wg.world_size),
-            *rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size),
-        )
-        if rejection is not None:
-            raise rejection
+        trainer_finalize = "finalize" if failure is None else "finalize_rejected_update"
+        try:
+            finalized = await asyncio.gather(
+                *self.actor_wg.execute_checkpoint_engine([trainer_finalize] * self.actor_wg.world_size),
+                *rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size),
+                return_exceptions=failure is not None,
+            )
+        except Exception as exc:
+            if failure is not None:  # dispatch itself can fail before gather starts
+                raise failure from exc
+            raise
+        if failure is not None:
+            cleanup_error = next((r for r in finalized if isinstance(r, BaseException)), None)
+            if cleanup_error is not None:
+                raise failure from cleanup_error
+            raise failure
 
+        self._weights_dirty = False
+        self._applied_global_steps = global_steps
         await self.resume_kv_cache_replicas()
         await self.resume_generation_replicas()
         return self._merge_sync_metrics(results[: self.actor_wg.world_size])

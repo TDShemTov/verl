@@ -270,6 +270,11 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
 
     send_weights_takes_engine = True
 
+    def prepare_full_seed(self) -> WorkerMetadata:
+        """Start a retry from full weights, even if a previous RPC failed during cleanup."""
+        self._shard_seeded = False
+        return self.prepare()
+
     def finalize_rejected_update(self) -> None:
         """Reseed every replica on the next send after a receiver drained an unapplied version."""
         self._shard_seeded = False
