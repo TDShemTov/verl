@@ -15,6 +15,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -30,6 +31,7 @@ from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
 from verl.utils.distributed.device import get_device_id
 from verl.utils.distributed.net_utils import is_valid_ipv6_address
+from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.base import BaseRollout
 from verl.workers.rollout.sglang.http_server_engine import AsyncHttpServerAdapter
@@ -47,7 +49,6 @@ from verl.workers.rollout.sglang.utils.sglang_utils import (
     normalize_lora_weight_name_for_sglang,
     normalize_peft_config_for_sglang,
 )
-from verl.workers.rollout.utils import ensure_async_iterator
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -235,14 +236,24 @@ class ServerAdapter(BaseRollout):
         if engine is not None:
             try:
                 await engine.begin_weight_update()
-            except aiohttp.ClientResponseError as e:
-                if e.status != 404:
+            except (Exception, asyncio.CancelledError) as e:
+                status = e.status if isinstance(e, aiohttp.ClientResponseError) else None
+                if status == 404:
+                    # Released SGLang (e.g. 0.5.20) loads each bucket without a session.
+                    logger.warning("SGLang server has no weight-update session endpoints; syncing without a session")
+                    self._weight_update_sessions_supported = False
+                    engine = None
+                elif status is not None and 400 <= status < 500 and status not in (408, 499):
+                    # A rejected begin can mean another session already owns the server.
                     raise
-                # Released SGLang (e.g. the pinned 0.5.20) has no session endpoints and
-                # loads each bucket as it arrives, so sync without a session as before.
-                logger.warning("SGLang server has no weight-update session endpoints; syncing without a session")
-                self._weight_update_sessions_supported = False
-                engine = None
+                else:
+                    # The server can open a session before the client or proxy times out.
+                    # Preserve the begin failure even if the compensating end also fails.
+                    try:
+                        await engine.end_weight_update()
+                    except Exception:
+                        logger.exception("Could not close SGLang weight-update session after an uncertain begin")
+                    raise
         try:
             yield
         finally:

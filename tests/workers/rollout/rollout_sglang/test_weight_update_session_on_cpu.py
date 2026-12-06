@@ -122,3 +122,48 @@ def test_session_rejection_is_not_mistaken_for_a_missing_endpoint():
     with pytest.raises(aiohttp.ClientResponseError):
         asyncio.run(_run_session(_rollout(engine), events))
     assert events == []
+    engine.end_weight_update.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "begin_error",
+    [RuntimeError("begin timed out"), _http_error(408), _http_error(499), _http_error(502), asyncio.CancelledError()],
+)
+def test_ambiguous_begin_closes_session_before_next_refit(begin_error):
+    events = []
+    session_open = False
+
+    async def begin():
+        nonlocal session_open
+        if session_open:
+            raise _http_error(400)
+        session_open = True
+        events.append("begin")
+        if len(events) == 1:
+            raise begin_error
+
+    async def end():
+        nonlocal session_open
+        assert session_open
+        session_open = False
+        events.append("end")
+
+    rollout = _rollout(SimpleNamespace(begin_weight_update=begin, end_weight_update=end))
+    with pytest.raises(type(begin_error)) as caught:
+        asyncio.run(_run_session(rollout, events))
+    assert caught.value is begin_error
+    asyncio.run(_run_session(rollout, events))
+    assert events == ["begin", "end", "begin", "bucket", "end"]
+
+
+def test_failed_cleanup_preserves_begin_error():
+    begin_error = RuntimeError("begin timed out")
+    engine = SimpleNamespace(
+        begin_weight_update=AsyncMock(side_effect=begin_error),
+        end_weight_update=AsyncMock(side_effect=_http_error(400)),
+    )
+    events = []
+    with pytest.raises(RuntimeError, match="begin timed out"):
+        asyncio.run(_run_session(_rollout(engine), events))
+    engine.end_weight_update.assert_awaited_once()
+    assert events == []
