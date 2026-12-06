@@ -119,7 +119,7 @@ def get_deepseek_v4_fusion_groups(hf_config) -> tuple[tuple[str, ...], ...]:
     return tuple(groups)
 
 
-def _fusion_key(name: str, groups: tuple[tuple[str, ...], ...]):
+def _fusion_key(name: str, dtype: torch.dtype, groups: tuple[tuple[str, ...], ...]):
     matches = [
         (index, suffix, len(group)) for index, group in enumerate(groups) for suffix in group if name.endswith(suffix)
     ]
@@ -128,6 +128,10 @@ def _fusion_key(name: str, groups: tuple[tuple[str, ...], ...]):
     if not matches:
         return None
     index, suffix, size = matches[0]
+    # Bridge can stream native FP8 through either loader. Only quantized wo_a
+    # weights have a scale companion; floating-point base weights load directly.
+    if suffix.endswith(".wo_a.weight") and dtype in (torch.bfloat16, torch.float16, torch.float32):
+        return None
     return name[: -len(suffix)], index, size
 
 
@@ -339,7 +343,7 @@ async def get_named_tensor_buckets(
 
     async for name, tensor in ensure_async_iterator(iterable):
         tensor_size = tensor.element_size() * tensor.numel()
-        match = _fusion_key(name, fusion_groups)
+        match = _fusion_key(name, tensor.dtype, fusion_groups)
         if match is not None:
             prefix, group_index, expected_size = match
             key = (prefix, group_index)
