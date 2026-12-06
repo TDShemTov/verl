@@ -30,6 +30,7 @@ from verl.utils.misc.import_utils import import_external_libs
 from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.rollout import BaseRollout, RolloutReplica, get_rollout_class
+from verl.workers.rollout.base import DeltaWeightUpdateRejected
 
 
 @dataclass
@@ -388,11 +389,16 @@ class CheckpointEngineWorker(Worker):
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     async def update_weights(self, global_steps: int = None):
         weights = self.checkpoint_engine.receive_weights(global_steps=global_steps)
-        await self.server_adapter.update_weights(
-            weights,
-            global_steps=global_steps,
-            wire_format=getattr(self.checkpoint_engine, "wire_format", "named_tensors"),
-        )
+        try:
+            await self.server_adapter.update_weights(
+                weights,
+                global_steps=global_steps,
+                wire_format=getattr(self.checkpoint_engine, "wire_format", "named_tensors"),
+            )
+        except DeltaWeightUpdateRejected as exc:
+            # The receive stream was drained. Return a result so the manager waits
+            # for the other replicas and senders before invalidating their diff base.
+            return DeltaWeightUpdateRejected(str(exc))
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE, blocking=False)
     def execute_checkpoint_engine(self, method: str, *args, **kwargs):
@@ -780,13 +786,20 @@ class CheckpointEngineManager:
         self._weights_dirty = True
         rollout_committed = rollout.update_weights(global_steps=global_steps)
         results = await asyncio.gather(*trainer_published, *rollout_committed)
-        self._weights_dirty = False
-        self._applied_global_steps = global_steps
+        rejection = next(
+            (r for r in results[len(trainer_published) :] if isinstance(r, DeltaWeightUpdateRejected)), None
+        )
+        if rejection is None:
+            self._weights_dirty = False
+            self._applied_global_steps = global_steps
 
+        trainer_finalize = "finalize" if rejection is None else "finalize_rejected_update"
         await asyncio.gather(
-            *self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size),
+            *self.actor_wg.execute_checkpoint_engine([trainer_finalize] * self.actor_wg.world_size),
             *rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size),
         )
+        if rejection is not None:
+            raise rejection
 
         await self.resume_kv_cache_replicas()
         await self.resume_generation_replicas()

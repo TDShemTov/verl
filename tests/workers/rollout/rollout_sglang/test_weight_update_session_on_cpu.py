@@ -16,15 +16,20 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
 pytest.importorskip("sglang")
 
 import aiohttp  # noqa: E402
+import torch.distributed as dist  # noqa: E402
+import torch.multiprocessing as mp  # noqa: E402
+from torch.distributed.device_mesh import init_device_mesh  # noqa: E402
 
+from verl.workers.rollout.base import DeltaWeightUpdateRejected  # noqa: E402
 from verl.workers.rollout.sglang import http_server_engine  # noqa: E402
 from verl.workers.rollout.sglang.http_server_engine import AsyncHttpServerAdapter  # noqa: E402
 from verl.workers.rollout.sglang.sglang_rollout import ServerAdapter  # noqa: E402
@@ -167,3 +172,55 @@ def test_failed_cleanup_preserves_begin_error():
         asyncio.run(_run_session(_rollout(engine), events))
     engine.end_weight_update.assert_awaited_once()
     assert events == []
+
+
+def _delta_session_worker(rank, rendezvous_file):
+    dist.init_process_group(
+        "gloo", rank=rank, world_size=2, init_method=f"file://{rendezvous_file}", timeout=timedelta(seconds=30)
+    )
+    try:
+        adapter = object.__new__(ServerAdapter)
+        adapter.device_mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("infer_tp",))
+        adapter._pd_role = None
+        adapter._weight_update_sessions_supported = True
+        adapter._engine = None
+        if rank == 0:
+            adapter._engine = SimpleNamespace(
+                begin_weight_update=AsyncMock(side_effect=[_http_error(400), None, _http_error(404)]),
+                end_weight_update=AsyncMock(),
+                update_weights_from_tensor=AsyncMock(),
+            )
+
+        drained = []
+
+        def rejected_flushes():
+            for is_last in (False, True):
+                yield [], is_last
+                drained.append(is_last)
+
+        with patch.object(dist, "gather_object", wraps=dist.gather_object) as gather:
+            with pytest.raises(DeltaWeightUpdateRejected, match="ClientResponseError.*400") as caught:
+                asyncio.run(adapter._update_weights_delta(rejected_flushes()))
+            if rank == 0:
+                assert isinstance(caught.value.__cause__, aiohttp.ClientResponseError)
+                assert caught.value.__cause__.status == 400
+            assert drained == [False, True]
+            gather.assert_not_called()
+        if rank == 0:
+            adapter._engine.update_weights_from_tensor.assert_not_awaited()
+
+        # Retry, then exercise the old-server fallback twice on the same TP group.
+        # Even an empty payload goes through the real delta flush's gather_object.
+        for _ in range(3):
+            asyncio.run(adapter._update_weights_delta(iter([([], True)])))
+
+        if rank == 0:
+            assert adapter._engine.begin_weight_update.await_count == 3
+            adapter._engine.end_weight_update.assert_awaited_once()
+            assert adapter._engine.update_weights_from_tensor.await_count == 3
+    finally:
+        dist.destroy_process_group()
+
+
+def test_rejected_delta_session_drains_all_tp_ranks_without_gathering(tmp_path):
+    mp.spawn(_delta_session_worker, args=(str(tmp_path / "session_rendezvous"),), nprocs=2)

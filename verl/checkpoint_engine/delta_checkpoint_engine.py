@@ -270,6 +270,11 @@ class DeltaShardedCheckpointEngine(NCCLCheckpointEngine):
 
     send_weights_takes_engine = True
 
+    def finalize_rejected_update(self) -> None:
+        """Reseed every replica on the next send after a receiver drained an unapplied version."""
+        self._shard_seeded = False
+        self.finalize()
+
     def prepare(self) -> WorkerMetadata:
         # Delta broadcasts small per-flush buffers directly, so skip the parent's
         # 2 * bucket_size fixed buffers. Still hand back the master zmq endpoint

@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Generator
 
 import aiohttp
@@ -33,7 +33,7 @@ from verl.utils.distributed.device import get_device_id
 from verl.utils.distributed.net_utils import is_valid_ipv6_address
 from verl.utils.misc.py_functional import ensure_async_iterator
 from verl.workers.config import HFModelConfig, RolloutConfig
-from verl.workers.rollout.base import BaseRollout
+from verl.workers.rollout.base import BaseRollout, DeltaWeightUpdateRejected
 from verl.workers.rollout.sglang.http_server_engine import AsyncHttpServerAdapter
 from verl.workers.rollout.sglang.patch.quant_refit_patch import LOADER_FQN, finalize_tensors
 from verl.workers.rollout.sglang.patch.sglang_patch import apply_sglang_envs_patch
@@ -404,7 +404,26 @@ class ServerAdapter(BaseRollout):
         """
         assert self._pd_role is None, "delta checkpoint engine does not support PD disaggregation"
         applied = 0
-        async with self._weight_update_session():
+        tp_mesh = self.device_mesh["infer_tp"]
+        async with AsyncExitStack() as stack:
+            begin_error = None
+            failure: list[str | None] = [None]
+            if tp_mesh.get_local_rank() == 0:
+                try:
+                    await stack.enter_async_context(self._weight_update_session())
+                except (Exception, asyncio.CancelledError) as exc:
+                    begin_error = exc
+                    failure[0] = f"{type(exc).__name__}: {exc}"
+            if tp_mesh.size() > 1:
+                torch.distributed.broadcast_object_list(failure, src=tp_mesh.mesh[0].item(), group=tp_mesh.get_group())
+            if failure[0] is not None:
+                # The trainer may already be broadcasting this version to every receiver.
+                # Complete those receives while skipping the TP gathers and HTTP updates.
+                for flush in flushes:
+                    del flush
+                message = f"SGLang TP leader failed to begin delta update: {failure[0]}"
+                raise DeltaWeightUpdateRejected(message) from begin_error
+
             for named, is_last in flushes:
                 await self._update_weights_delta_flush(named, flush_cache=is_last)
                 applied += 1

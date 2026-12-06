@@ -24,7 +24,11 @@ from verl import DataProto
 from verl.utils.misc.config import omega_conf_to_dataclass
 from verl.workers.config import HFModelConfig, RolloutConfig
 
-__all__ = ["BaseRollout", "RolloutLayout"]
+__all__ = ["BaseRollout", "DeltaWeightUpdateRejected", "RolloutLayout"]
+
+
+class DeltaWeightUpdateRejected(RuntimeError):
+    """A receiver drained the delta transport after its server rejected the update."""
 
 
 @dataclass
