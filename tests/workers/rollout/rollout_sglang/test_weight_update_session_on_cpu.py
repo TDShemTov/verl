@@ -25,12 +25,14 @@ import pytest
 pytest.importorskip("sglang")
 
 import aiohttp  # noqa: E402
+import torch  # noqa: E402
 import torch.distributed as dist  # noqa: E402
 import torch.multiprocessing as mp  # noqa: E402
 from torch.distributed.device_mesh import init_device_mesh  # noqa: E402
+from torch.distributed.tensor import DTensor, Shard  # noqa: E402
 
 from verl.workers.rollout.base import DeltaWeightUpdateRejected  # noqa: E402
-from verl.workers.rollout.sglang import http_server_engine  # noqa: E402
+from verl.workers.rollout.sglang import http_server_engine, sglang_rollout  # noqa: E402
 from verl.workers.rollout.sglang.http_server_engine import AsyncHttpServerAdapter  # noqa: E402
 from verl.workers.rollout.sglang.sglang_rollout import ServerAdapter  # noqa: E402
 
@@ -224,3 +226,88 @@ def _delta_session_worker(rank, rendezvous_file):
 
 def test_rejected_delta_session_drains_all_tp_ranks_without_gathering(tmp_path):
     mp.spawn(_delta_session_worker, args=(str(tmp_path / "session_rendezvous"),), nprocs=2)
+
+
+def _check_named_session(rank, actor_mesh, mesh, rejecting_rank, async_weights=False, is_pd=False):
+    adapter = object.__new__(ServerAdapter)
+    adapter.device_mesh = mesh
+    adapter._pd_role = ("prefill" if rank == 0 else "decode") if is_pd else None
+    adapter._pd_tp_local_rank = 0 if is_pd else None
+    adapter._weight_update_sessions_supported = True
+    adapter.config = SimpleNamespace(checkpoint_engine=SimpleNamespace(update_weights_bucket_megabytes=1))
+    adapter.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="llama"))
+    adapter._init_server_adapter = AsyncMock()
+    adapter._engine = None
+    if adapter._is_server_tp_leader():
+        adapter._engine = SimpleNamespace(
+            begin_weight_update=AsyncMock(
+                side_effect=[_http_error(400) if rank == rejecting_rank else None, None, _http_error(404)]
+            ),
+            end_weight_update=AsyncMock(),
+            flush_cache=AsyncMock(),
+        )
+        if is_pd and rank != rejecting_rank:
+            # Even a failed close on the successful server must leave the
+            # rejecting peer's 400 visible to the caller.
+            adapter._engine.end_weight_update.side_effect = [RuntimeError("end reply lost"), None]
+
+    exhausted = []
+
+    def export():
+        for i in range(2):
+            shard = DTensor.from_local(torch.tensor([rank + i]), actor_mesh, [Shard(0)])
+            yield f"proj{i}.weight", shard.full_tensor()
+        exhausted.append(True)
+
+    async def async_export():
+        for item in export():
+            yield item
+
+    weights = async_export if async_weights else export
+    with (
+        patch.object(sglang_rollout, "sgl_update_weights", new_callable=AsyncMock) as apply,
+        patch.object(sglang_rollout, "_to_ipc_device", side_effect=lambda tensor: tensor),
+    ):
+        with pytest.raises((aiohttp.ClientResponseError, RuntimeError), match="400") as rejected:
+            asyncio.run(adapter.update_weights(weights(), peft_config={"r": 1}, base_sync_done=False))
+        assert not isinstance(rejected.value, DeltaWeightUpdateRejected)
+        assert exhausted == [True]
+        apply.assert_not_awaited()
+        if adapter._engine is not None:
+            adapter._engine.flush_cache.assert_not_awaited()
+            assert adapter._engine.end_weight_update.await_count == int(rank != rejecting_rank)
+
+        for _ in range(3):  # successful retry, 404 fallback, cached fallback
+            asyncio.run(adapter.update_weights(weights()))
+        assert len(exhausted) == 4
+        assert apply.await_count == 3
+        for call in apply.await_args_list:
+            bucket = call.kwargs["params_batch"]
+            assert [(name, tensor.tolist()) for name, tensor in bucket] == [
+                ("proj0.weight", [0, 1]),
+                ("proj1.weight", [1, 2]),
+            ]
+        if adapter._engine is not None:
+            assert adapter._engine.begin_weight_update.await_count == 3
+            assert adapter._engine.flush_cache.await_count == 3
+
+
+def _named_session_worker(rank, rendezvous_file):
+    dist.init_process_group(
+        "gloo", rank=rank, world_size=2, init_method=f"file://{rendezvous_file}", timeout=timedelta(seconds=30)
+    )
+    try:
+        actor_mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("fsdp",))
+        tp2 = init_device_mesh("cpu", (2,), mesh_dim_names=("infer_tp",))
+        tp1 = init_device_mesh("cpu", (2, 1), mesh_dim_names=("dp", "infer_tp"))
+        # Ordinary TP, two separate replicas sharing an FSDP export, and a PD
+        # server whose leader is rank one in the configured rollout mesh.
+        _check_named_session(rank, actor_mesh, tp2, rejecting_rank=0)
+        _check_named_session(rank, actor_mesh, tp1, rejecting_rank=1, async_weights=True)
+        _check_named_session(rank, actor_mesh, tp2, rejecting_rank=1, is_pd=True)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_rejected_named_session_drains_collective_exports_before_retry(tmp_path):
+    mp.spawn(_named_session_worker, args=(str(tmp_path / "named_session_rendezvous"),), nprocs=2)

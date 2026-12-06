@@ -260,6 +260,60 @@ class ServerAdapter(BaseRollout):
             if engine is not None:
                 await engine.end_weight_update()
 
+    @asynccontextmanager
+    async def _coordinated_weight_update_session(self, weights, *, delta=False):
+        # Named exports may run FSDP collectives across rollout TP groups. The
+        # default process group spans the hybrid actor, or one standalone replica.
+        # Delta IPC gathers are scoped to infer_tp.
+        group = self.device_mesh["infer_tp"].get_group() if delta else None
+        dist = torch.distributed
+        async with AsyncExitStack() as stack:
+            begin_error = None
+            failure = None
+            try:
+                # Each actual server leader opens its session, including PD leaders
+                # that aren't rank zero in the configured infer_tp mesh.
+                await stack.enter_async_context(self._weight_update_session())
+            except (Exception, asyncio.CancelledError) as exc:
+                begin_error = exc
+                failure = f"{type(exc).__name__}: {exc}"
+
+            if dist.get_world_size(group) > 1:
+                no_failure = dist.get_world_size()
+                failed_rank = torch.tensor(
+                    dist.get_rank() if begin_error is not None else no_failure, device=self.device_mesh.device_type
+                )
+                dist.all_reduce(failed_rank, op=dist.ReduceOp.MIN, group=group)
+                src = int(failed_rank.item())
+                if src != no_failure:
+                    details = [failure]
+                    dist.broadcast_object_list(details, src=src, group=group, device=failed_rank.device)
+                    failure = details[0]
+
+            if failure is not None:
+                # Finish the matching FSDP all-gathers or checkpoint receives on
+                # every rank. No tensors from this update reach the servers.
+                # Iterate directly so an adapter generator doesn't retain the last
+                # full tensor or GPU flush while the next one is materialized.
+                if hasattr(weights, "__aiter__"):
+                    async for item in weights:
+                        del item
+                else:
+                    for item in weights:
+                        del item
+                try:
+                    await stack.aclose()
+                except Exception:
+                    logger.exception("Could not close SGLang session after a peer rejected the update")
+                if delta:
+                    raise DeltaWeightUpdateRejected(
+                        f"SGLang TP leader failed to begin delta update: {failure}"
+                    ) from begin_error
+                if begin_error is not None:
+                    raise begin_error
+                raise RuntimeError(f"SGLang server leader failed to begin weight update: {failure}")
+            yield
+
     async def resume(self, tags: list[str]):
         """Resume rollout weights or kv cache in GPU memory.
 
@@ -354,7 +408,7 @@ class ServerAdapter(BaseRollout):
                 for _, tensor in weights:
                     _preprocess_tensor_for_update_weights(tensor.detach())
         else:
-            async with self._weight_update_session():
+            async with self._coordinated_weight_update_session(weights):
                 update_weights_bucket_bytes = int(self.config.checkpoint_engine.update_weights_bucket_megabytes) << 20
                 fusion_groups = get_deepseek_v4_fusion_groups(self.model_config.hf_config)
 
@@ -404,26 +458,7 @@ class ServerAdapter(BaseRollout):
         """
         assert self._pd_role is None, "delta checkpoint engine does not support PD disaggregation"
         applied = 0
-        tp_mesh = self.device_mesh["infer_tp"]
-        async with AsyncExitStack() as stack:
-            begin_error = None
-            failure: list[str | None] = [None]
-            if tp_mesh.get_local_rank() == 0:
-                try:
-                    await stack.enter_async_context(self._weight_update_session())
-                except (Exception, asyncio.CancelledError) as exc:
-                    begin_error = exc
-                    failure[0] = f"{type(exc).__name__}: {exc}"
-            if tp_mesh.size() > 1:
-                torch.distributed.broadcast_object_list(failure, src=tp_mesh.mesh[0].item(), group=tp_mesh.get_group())
-            if failure[0] is not None:
-                # The trainer may already be broadcasting this version to every receiver.
-                # Complete those receives while skipping the TP gathers and HTTP updates.
-                for flush in flushes:
-                    del flush
-                message = f"SGLang TP leader failed to begin delta update: {failure[0]}"
-                raise DeltaWeightUpdateRejected(message) from begin_error
-
+        async with self._coordinated_weight_update_session(flushes, delta=True):
             for named, is_last in flushes:
                 await self._update_weights_delta_flush(named, flush_cache=is_last)
                 applied += 1
