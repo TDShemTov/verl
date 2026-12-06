@@ -1037,26 +1037,15 @@ def preprocess_vlm_thd_engine(
 
 
 def build_vlm_attn_mask_bshd(
-    input_ids: torch.Tensor, batch_size: int, pad_token_id: int = None, forced_max_seqlen: int | None = None
+    input_ids: torch.Tensor,
+    batch_size: int,
+    pad_token_id: int = None,
+    forced_max_seqlen: int | None = None,
+    use_fp8_padding: bool = False,
 ):
     seqlens_in_batch = input_ids.offsets().diff()
-    # When ``forced_max_seqlen`` is given, pad to the mini-batch global max (raw, unaligned)
-    # so the VLM padded tensors share the same `s_q` as the label/loss_mask produced by
-    # preprocess_bshd_engine; otherwise logits.shape[:2] != label.shape[:2]. TP/CP alignment
-    # is still applied below.
     max_seqlen = forced_max_seqlen if forced_max_seqlen is not None else seqlens_in_batch.max().item()
-
-    # For CP (zigzag), sequence length must be divisible by (2 * cp_size).
-    # After zigzag-CP split each rank holds s/cp_size tokens, which must also be
-    # divisible by tp_size for sequence-parallel scatter.  Therefore the total
-    # sequence length must be divisible by tp_size * cp_size * 2.
-    tp_size = mpu.get_tensor_model_parallel_world_size()
-    cp_size = mpu.get_context_parallel_world_size()
-    align_size = tp_size * cp_size * 2 if cp_size > 1 else tp_size
-    if align_size > 1:
-        pad_size = (align_size - max_seqlen % align_size) % align_size
-        max_seqlen += pad_size
-
+    max_seqlen = get_bshd_padded_seqlen(max_seqlen, batch_size, use_fp8_padding)
     input_ids_bshd = input_ids.to_padded_tensor(pad_token_id, output_size=(batch_size, max_seqlen))
 
     if is_npu_available:

@@ -59,6 +59,50 @@ def test_engine_registry_uses_supported_model_layout(monkeypatch, architecture, 
     assert registry.get_mcore_engine_forward_fn(config)()["vision_model"] is vision_model
 
 
+@pytest.mark.parametrize("fp8, forced_max_seqlen, width", [(None, None, 100), ("e4m3", None, 128), ("e4m3", 130, 256)])
+@pytest.mark.parametrize("architecture", ["Qwen3VLForConditionalGeneration", "Glm5NextForConditionalGeneration"])
+def test_vlm_bshd_input_and_loss_widths(monkeypatch, architecture, fp8, forced_max_seqlen, width):
+    from verl.workers.engine.megatron.models import util
+
+    monkeypatch.setattr(util.mpu, "get_context_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(util.mpu, "get_context_parallel_rank", lambda: 0)
+    monkeypatch.setattr(util.mpu, "get_context_parallel_group", lambda: None)
+    monkeypatch.setattr(util.mpu, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(util, "is_npu_available", False)
+    monkeypatch.setitem(sys.modules, "megatron.bridge.models.glm5next.glm53flash_bridge", None)
+    tokens = torch.arange(100)
+    ids = torch.nested.as_nested_tensor([tokens], layout=torch.jagged)
+    mask = torch.nested.as_nested_tensor([torch.ones_like(tokens, dtype=torch.bool)], layout=torch.jagged)
+
+    class Model:
+        config = SimpleNamespace(fp8=fp8, fp8_recipe="blockwise")
+        pre_process = post_process = True
+
+        def __call__(self, input_ids, attention_mask, position_ids, labels, loss_mask):
+            assert input_ids.shape == attention_mask.shape == labels.shape == loss_mask.shape == (1, width)
+            torch.testing.assert_close(attention_mask[0], torch.arange(width) < len(tokens))
+            assert (input_ids[~attention_mask] == -1).all()
+            return input_ids
+
+    def logits_processor(output, label):
+        assert output.shape == label.shape
+        return {"tokens": output}
+
+    forward = registry.get_mcore_engine_forward_fn(SimpleNamespace(architectures=[architecture]))
+    result = forward(
+        Model(),
+        ids,
+        {},
+        logits_processor=logits_processor,
+        logits_processor_args={"label": ids, "loss_mask": mask},
+        data_format="bshd",
+        pad_token_id=-1,
+        mtp_enable_train=True,
+        forced_max_seqlen=forced_max_seqlen,
+    )
+    torch.testing.assert_close(result["tokens"][0], tokens)
+
+
 def test_native_hook_selection_preserves_forward_and_is_idempotent(monkeypatch):
     model = _new_uninitialized_model()
     original_forward = model.forward.__func__

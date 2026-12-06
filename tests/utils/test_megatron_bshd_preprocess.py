@@ -149,6 +149,20 @@ def test_preprocess_bshd_engine_preserves_1d_input_shape_on_cpu(monkeypatch):
     torch.testing.assert_close(position_ids, torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]], dtype=torch.long))
 
 
+@pytest.mark.parametrize("cp_rank", [0, 1])
+def test_vlm_bshd_fp8_padding_matches_context_parallel_shards(monkeypatch, cp_rank):
+    util = _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size=2, cp_size=2, cp_rank=cp_rank)
+    ids = _nested_tensor([torch.arange(200), torch.arange(100)])
+
+    full_ids, full_mask = util.build_vlm_attn_mask_bshd(ids, 2, pad_token_id=-1, use_fp8_padding=True)
+    local_ids, local_mask, positions = util.preprocess_bshd_engine(ids, use_fp8_padding=True)
+
+    assert full_ids.shape == full_mask.shape == (2, 256)
+    assert local_ids.shape == local_mask.shape == (2, 128)
+    torch.testing.assert_close(full_mask.gather(1, positions), local_mask)
+    torch.testing.assert_close(full_ids.gather(1, positions)[local_mask], local_ids[local_mask])
+
+
 def test_preprocess_thd_engine_rounds_packed_length_to_bucket_without_cp(monkeypatch):
     mcore_util = _load_mcore_util_with_stubbed_megatron(monkeypatch, tp_size=1, cp_size=1)
     input_ids = _nested_tensor([torch.arange(513)])

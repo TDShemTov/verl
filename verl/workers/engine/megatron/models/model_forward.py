@@ -345,7 +345,11 @@ def gptmodel_forward_model_engine(
             raise ValueError("GLM-5.3-Flash requires data_format='thd'.")
         if vision_model:
             input_ids_bshd, attention_mask = build_vlm_attn_mask_bshd(
-                input_ids, batch_size, pad_token_id, forced_max_seqlen=forced_max_seqlen
+                input_ids,
+                batch_size,
+                pad_token_id,
+                forced_max_seqlen=forced_max_seqlen,
+                use_fp8_padding=use_fp8_padding,
             )
         elif deepseek_v41_multimodal:
             # Native DeepSeek-V4.1 CSA2 accepts only the ordinary causal mask.
