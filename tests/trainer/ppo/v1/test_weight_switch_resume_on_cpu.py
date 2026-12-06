@@ -41,6 +41,7 @@ def _naive_manager(replica):
 
     manager = CheckpointEngineManager.__new__(CheckpointEngineManager)
     manager.backend = "naive"
+    manager._weights_dirty = False
     manager.replicas = [replica]
     manager.actor_wg = SimpleNamespace(update_weights=lambda **kwargs: [_weights_updated()])
     return manager
